@@ -1,10 +1,11 @@
 # pgeditor
 
-A small, keyboard-driven terminal UI (TUI) for browsing and editing PostgreSQL tables. It is written in Go with [pgx](https://github.com/jackc/pgx), [Bubble Tea](https://github.com/charmbracelet/bubbletea) and [Lip Gloss](https://github.com/charmbracelet/lipgloss), and it uses the same connection settings as `psql`.
+A small, keyboard-driven terminal UI (TUI) for browsing and editing PostgreSQL tables. It is written in Go with [pgx](https://github.com/jackc/pgx), [Bubble Tea](https://github.com/charmbracelet/bubbletea) and [Lip Gloss](https://github.com/charmbracelet/lipgloss) and it uses the same connection settings as `psql`.
 
 Current version: **0.3.0**
 
-
+![Screenshot](img/pgeditor-0.2.0-screenshot.png)
+![Editor](img/pgeditor-0.2.0-edit-dialog.png)
 
 ## Features
 
