@@ -2,13 +2,17 @@
 
 A small, keyboard-driven terminal UI (TUI) for browsing and editing PostgreSQL tables. It is written in Go with [pgx](https://github.com/jackc/pgx), [Bubble Tea](https://github.com/charmbracelet/bubbletea) and [Lip Gloss](https://github.com/charmbracelet/lipgloss), and it uses the same connection settings as `psql`.
 
-Current version: **0.1.1**
+Current version: **0.2.0**
 
 ## Features
 
 - Connects like `psql`: `PG*` environment variables, `~/.pgpass`, or a connection string.
+- Two-pane layout: table list with live filter on the left, data grid on the right.
 - Table overview with row counts, per-table size, and total database size.
-- Cursor-driven grid with horizontal and vertical scrolling.
+- Cursor-driven grid with horizontal and vertical scrolling, zebra striping, right-aligned numbers and dimmed `NULL` values.
+- Edit, add, delete and search in overlay dialogs on top of the grid.
+- Dark and light themes with automatic detection (`--theme auto|dark|light`), and an ASCII-only mode (`--ascii`).
+- Correct alignment with wide characters (East Asian text, emoji), measured in terminal cells.
 - Edit any cell, set a cell to `NULL`, add rows, and delete rows (with confirmation).
 - Paging (100 rows per page) with correct ordering by primary key.
 - Case-insensitive search across all columns, executed in the database (covers all pages).
@@ -28,10 +32,10 @@ go mod tidy
 go build -o pgeditor
 ```
 
-Set a version at build time:
+The version is read from the `VERSION` file and embedded at build time:
 
 ```sh
-go build -ldflags "-X main.version=0.2" -o pgeditor 
+go build -o pgeditor
 ./pgeditor --version
 ```
 
@@ -50,24 +54,54 @@ Using a connection string:
 ./pgeditor "postgres://appuser@localhost:5432/appdb?sslmode=require"
 ```
 
+Valid `sslmode` values are `disable`, `allow`, `prefer`, `require`, `verify-ca` and `verify-full`. Any other value (for example `none`) is rejected with a connection error.
+
+Options (accepted before or after the connection string):
+
+| Option | Effect |
+|---|---|
+| `--theme auto\|dark\|light` | Colour theme. Default `auto`, or the value of `PGEDITOR_THEME`. |
+| `--ascii` | Draw borders, markers and key hints with ASCII characters only. |
+| `--no-zebra` | Start without zebra striping (toggle at runtime with `z`). |
+| `-v`, `--version` | Print the version and exit. |
+| `-h`, `--help` | Show usage. |
+
+`auto` asks the terminal for its background colour. Inside tmux or screen that query is not possible, so `dark` is used; set `PGEDITOR_THEME=light` in your shell profile if you use a light terminal with tmux.
+
 If no password is given, the underlying driver reads `~/.pgpass` (mode `0600`) just as `psql` does. For a local Unix socket with `trust` authentication, no password is needed at all.
 
 ## Key bindings
+
+Press `?` at any time for the full key list.
+
+### Everywhere
+
+| Key | Action |
+|---|---|
+| Tab / Shift+Tab | Switch focus between the table list and the data grid |
+| `t` | Toggle dark / light theme |
+| `z` | Toggle zebra striping |
+| `?` | Key help |
+| `q`, Ctrl+C | Quit |
 
 ### Table list
 
 | Key | Action |
 |---|---|
 | Up / Down, `k` / `j` | Move selection |
-| Enter | Open table |
+| PgUp / PgDn, Home / End, `g` / `G` | Move by page, to first / last |
+| Enter, Right, `l` | Open table (focus moves to the grid) |
+| `/` | Filter tables by name (live; Enter keeps the filter, Esc clears it) |
+| Esc | Clear an active filter |
 | `r` | Refresh row counts and sizes |
-| `q` | Quit |
 
-### Table view
+### Data grid
 
 | Key | Action |
 |---|---|
 | Arrow keys, `h` `j` `k` `l` | Move the cell cursor |
+| `g` / `G` | First / last row of the page |
+| Home / End, `0` / `$` | First / last column |
 | PgUp / PgDn | Move one screen of rows |
 | `>` or `.` | Next page |
 | `<` or `,` | Previous page |
@@ -77,9 +111,8 @@ If no password is given, the underlying driver reads `~/.pgpass` (mode `0600`) j
 | `/` | Search all columns |
 | `r` | Reload the current page |
 | Esc | Clear the active search; if none, return to the table list |
-| `q` | Quit |
 
-### Edit, add, search and delete dialogs
+### Dialogs
 
 | Dialog | Keys |
 |---|---|
@@ -88,7 +121,7 @@ If no password is given, the underlying driver reads `~/.pgpass` (mode `0600`) j
 | Search | Enter applies (empty clears the filter), Esc cancels |
 | Delete | `y` confirms, `n` or Esc cancels |
 
-`Ctrl+C` quits from any screen.
+If a save fails (for example invalid input for the column type), the dialog stays open with the database error, so the input is not lost.
 
 ## Behavior notes
 
@@ -101,6 +134,8 @@ If no password is given, the underlying driver reads `~/.pgpass` (mode `0600`) j
 - **Sizes** include indexes and TOAST data.
 - **Types.** Values are displayed as text and written back as text parameters, and PostgreSQL converts them to the column type. Invalid input is reported in the status line.
 - **SQL safety.** Schema, table and column names are quoted with pgx identifier quoting, and all values are sent as bound parameters.
+- **Display safety.** Control characters in cell values (including the escape character) are replaced before drawing, so data cannot inject terminal escape sequences. Line breaks are shown as `↵`.
+- **One command at a time.** While a database command runs, further commands are refused with "Busy, please wait…", because a single pgx connection cannot run commands concurrently.
 
 ## Security notes
 
@@ -113,16 +148,21 @@ If no password is given, the underlying driver reads `~/.pgpass` (mode `0600`) j
 - One statement per action; there are no transactions or undo.
 - Primary-key matching compares the key as text (`column::text = $n`), which cannot use the primary-key index. This is fine for small and medium tables but slow on very large ones.
 - Offset-based paging gets slower deep into very large tables.
-- Wide characters are measured by rune count, so some alignment glitches may appear with East Asian or emoji text.
+- Characters that some terminals draw with a configurable width ("ambiguous width", for example `…` or box-drawing lines when GNOME Terminal is set to "wide") can misalign borders. Keep that setting at "narrow" (the default), or use `--ascii`.
 - Binary (`bytea`) and very large values are shown as text and truncated in the grid.
 
 ## Project layout
 
 | File | Purpose |
 |---|---|
-| `main.go` | Bubble Tea model, key handling and views |
+| `main.go` | Types, model, command-line options and start-up |
+| `update.go` | Key handling and state changes |
+| `view.go` | Layout, panes, status bars and dialogs |
+| `theme.go` | Colour palettes, styles and glyph sets |
+| `text.go` | Width-safe text helpers and the dialog overlay |
 | `database.go` | Connection, table overview, paging, search and write operations |
-| `LICENSE` | BSD 2-Clause license |
+| `DESIGN.md` | UI design decisions and their reasons |
+| `LICENSE.md` | BSD 2-Clause license |
 
 ## Dependencies
 
@@ -130,11 +170,12 @@ If no password is given, the underlying driver reads `~/.pgpass` (mode `0600`) j
 - [github.com/charmbracelet/bubbletea](https://github.com/charmbracelet/bubbletea)
 - [github.com/charmbracelet/bubbles](https://github.com/charmbracelet/bubbles) (text input)
 - [github.com/charmbracelet/lipgloss](https://github.com/charmbracelet/lipgloss)
+- [github.com/charmbracelet/x/ansi](https://github.com/charmbracelet/x) (width-aware truncation)
 
 Each dependency has its own license; see the respective projects.
 
 ## License
 
-BSD 2-Clause "Simplified" License. See [LICENSE](LICENSE).
+BSD 2-Clause "Simplified" License. See [LICENSE.md](LICENSE.md).
 
 Copyright (c) 2026 Javor.Evstatiev@3pplus.at 

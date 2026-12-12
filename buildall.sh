@@ -4,8 +4,8 @@
 # The version comes from the VERSION file (also embedded into the binary).
 #
 # Usage:
-#   ./build.sh
-#   TARGETS="linux/amd64 windows/amd64" ./build.sh
+#   ./buildall.sh
+#   TARGETS="linux/amd64 windows/amd64" ./buildall.sh
 #
 # Output: dist/pgeditor-<version>-<os>-<arch>.tar.gz (.zip for Windows)
 #         dist/SHA256SUMS
@@ -66,7 +66,7 @@ for target in $TARGETS; do
 	CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
 		go build -trimpath -ldflags "-s -w" -o "$stage/$bin" .
 
-	for f in README.md LICENSE VERSION; do
+	for f in README.md LICENSE LICENSE.md VERSION; do
 		[ -f "$f" ] && cp "$f" "$stage/"
 	done
 

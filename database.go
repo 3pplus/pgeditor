@@ -1,4 +1,3 @@
-
 package main
 
 import (
@@ -140,7 +139,7 @@ func loadTable(conn *pgx.Conn, ref tableRef, page int, search string) tea.Cmd {
 		ctx := context.Background()
 
 		colRows, err := conn.Query(ctx, `
-			SELECT column_name,
+			SELECT column_name, udt_name,
 			       (column_default IS NOT NULL
 			        OR is_identity = 'YES'
 			        OR is_generated = 'ALWAYS') AS auto,
@@ -151,21 +150,21 @@ func loadTable(conn *pgx.Conn, ref tableRef, page int, search string) tea.Cmd {
 			ORDER BY ordinal_position
 		`, ref.Schema, ref.Name)
 		if err != nil {
-			return tableLoadedMsg{Err: err}
+			return tableLoadedMsg{Ref: ref, Err: err}
 		}
 
 		var cols []colInfo
 		for colRows.Next() {
 			var c colInfo
-			if err := colRows.Scan(&c.Name, &c.Auto, &c.ReadOnly); err != nil {
+			if err := colRows.Scan(&c.Name, &c.Type, &c.Auto, &c.ReadOnly); err != nil {
 				colRows.Close()
-				return tableLoadedMsg{Err: err}
+				return tableLoadedMsg{Ref: ref, Err: err}
 			}
 			cols = append(cols, c)
 		}
 		colRows.Close()
 		if err := colRows.Err(); err != nil {
-			return tableLoadedMsg{Err: err}
+			return tableLoadedMsg{Ref: ref, Err: err}
 		}
 
 		pkRows, err := conn.Query(ctx, `
@@ -180,7 +179,7 @@ func loadTable(conn *pgx.Conn, ref tableRef, page int, search string) tea.Cmd {
 			ORDER BY kcu.ordinal_position
 		`, ref.Schema, ref.Name)
 		if err != nil {
-			return tableLoadedMsg{Err: err}
+			return tableLoadedMsg{Ref: ref, Err: err}
 		}
 
 		var pk []string
@@ -188,13 +187,13 @@ func loadTable(conn *pgx.Conn, ref tableRef, page int, search string) tea.Cmd {
 			var name string
 			if err := pkRows.Scan(&name); err != nil {
 				pkRows.Close()
-				return tableLoadedMsg{Err: err}
+				return tableLoadedMsg{Ref: ref, Err: err}
 			}
 			pk = append(pk, name)
 		}
 		pkRows.Close()
 		if err := pkRows.Err(); err != nil {
-			return tableLoadedMsg{Err: err}
+			return tableLoadedMsg{Ref: ref, Err: err}
 		}
 
 		// Optional search filter across all columns.
@@ -212,7 +211,7 @@ func loadTable(conn *pgx.Conn, ref tableRef, page int, search string) tea.Cmd {
 		var total int64
 		countQuery := fmt.Sprintf("SELECT count(*) FROM %s AS t%s", qualified(ref), where)
 		if err := conn.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
-			return tableLoadedMsg{Err: err}
+			return tableLoadedMsg{Ref: ref, Err: err}
 		}
 
 		lastPage := 0
@@ -254,7 +253,7 @@ func loadTable(conn *pgx.Conn, ref tableRef, page int, search string) tea.Cmd {
 
 		dataRows, err := conn.Query(ctx, query, args...)
 		if err != nil {
-			return tableLoadedMsg{Err: err}
+			return tableLoadedMsg{Ref: ref, Err: err}
 		}
 		defer dataRows.Close()
 
@@ -266,15 +265,16 @@ func loadTable(conn *pgx.Conn, ref tableRef, page int, search string) tea.Cmd {
 				ptrs[i] = &values[i]
 			}
 			if err := dataRows.Scan(ptrs...); err != nil {
-				return tableLoadedMsg{Err: err}
+				return tableLoadedMsg{Ref: ref, Err: err}
 			}
 			result = append(result, values)
 		}
 		if err := dataRows.Err(); err != nil {
-			return tableLoadedMsg{Err: err}
+			return tableLoadedMsg{Ref: ref, Err: err}
 		}
 
 		return tableLoadedMsg{
+			Ref:   ref,
 			Cols:  cols,
 			PK:    pk,
 			Rows:  result,
