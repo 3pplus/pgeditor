@@ -134,8 +134,13 @@ func main() {
 
 	m := model{connString: connString, screen: screenTables, input: ti, searchInput: si}
 
-	if _, err := tea.NewProgram(m, tea.WithAltScreen()).Run(); err != nil {
+	final, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	if fm, ok := final.(model); ok && fm.err != nil {
+		fmt.Fprintln(os.Stderr, "connection error:", fm.err)
 		os.Exit(1)
 	}
 }
