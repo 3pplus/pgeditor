@@ -35,7 +35,11 @@ func (m model) bodyHeight() int { return maxInt(6, m.height-chromeLines) }
 func (m model) sidebarWidth() int {
 	w := len("Tables") + 6
 	for _, t := range m.tables {
-		w = maxInt(w, width(t.FullName())+width(formatCount(t))+6)
+		tw := width(t.FullName()) + width(formatCount(t)) + 6
+		if t.matview() {
+			tw += 3 // " mv" tag
+		}
+		w = maxInt(w, tw)
 	}
 	return clamp(w, minSidebar, minInt(maxSidebar, maxInt(minSidebar, m.width*2/5)))
 }
@@ -180,6 +184,9 @@ func (m model) viewHeaderBar() string {
 	if m.dbName != "" {
 		parts = append(parts, st.barText.Bold(true).Render(m.dbName))
 		info := []string{m.dbSize, fmt.Sprintf("%d tables", len(m.tables))}
+		if m.server.Version != "" {
+			info = append(info, "PG "+m.server.Version)
+		}
 		if m.dbUser != "" {
 			info = append(info, m.dbUser+"@"+m.dbHost)
 		}
@@ -206,6 +213,10 @@ func (m model) mode() string {
 		return "SEARCH"
 	case dlgHelp:
 		return "HELP"
+	case dlgDDL:
+		return "DDL"
+	case dlgSave:
+		return "SAVE"
 	}
 	if m.focus == focusTables {
 		if m.filtering {
@@ -222,7 +233,14 @@ func (m model) viewStatusBar() string {
 	var info []string
 	if m.focus == focusTables {
 		if t, ok := m.cursorTable(); ok {
-			info = append(info, t.FullName(), formatCount(t)+" rows", t.Size)
+			if t.Populated {
+				info = append(info, t.FullName(), formatCount(t)+" rows", t.Size)
+			} else {
+				info = append(info, t.FullName(), "not populated", t.Size)
+			}
+			if t.matview() {
+				info = append(info, "materialized view")
+			}
 		}
 	} else if m.loaded {
 		if len(m.rows) > 0 {
@@ -232,13 +250,16 @@ func (m model) viewStatusBar() string {
 		}
 		if len(m.cols) > 0 {
 			c := m.cols[m.colCur]
-			info = append(info, fmt.Sprintf("col %s (%s)", c.Name, c.Type))
+			info = append(info, fmt.Sprintf("col %s (%s)", c.Name, c.TypeDisplay))
 		}
 		info = append(info, fmt.Sprintf("page %d/%d", m.page+1, m.totalPages()))
 		if m.search != "" {
 			info = append(info, fmt.Sprintf("search %q", m.search))
 		}
-		if len(m.pk) == 0 {
+		switch {
+		case m.cur.matview():
+			info = append(info, "read-only (materialized view)")
+		case len(m.pk) == 0:
 			info = append(info, "read-only (no primary key)")
 		}
 	}
@@ -289,10 +310,13 @@ func (m model) viewKeyHints() string {
 	case m.focus == focusTables && m.filtering:
 		s = keyHints("type", "filter", gl.ArrowsUD, "move", "enter", "done", "esc", "clear")
 	case m.focus == focusTables:
-		s = keyHints(gl.ArrowsUD, "move", "enter", "open", "/", "filter", "tab", "data", "r", "refresh", "t", "theme", "?", "help", "q", "quit")
+		s = keyHints(gl.ArrowsUD, "move", "enter", "open", "/", "filter", "D", "DDL", "tab", "data", "r", "refresh", "t", "theme", "?", "help", "q", "quit")
+	case m.cur.matview():
+		s = keyHints(gl.Arrows, "move", "/", "search", "< >", "page", "D", "DDL",
+			"tab", "tables", "z", "zebra", "?", "help", "q", "quit")
 	default:
 		s = keyHints(gl.Arrows, "move", "enter", "edit", "a", "add", "d", "delete", "/", "search", "< >", "page",
-			"tab", "tables", "z", "zebra", "?", "help", "q", "quit")
+			"D", "DDL", "tab", "tables", "z", "zebra", "?", "help", "q", "quit")
 	}
 	return padLine(s, m.width)
 }
@@ -363,7 +387,11 @@ func (m model) viewTablePane() string {
 	for i := m.tableOff; i < end; i++ {
 		t := m.tables[vis[i]]
 		count := formatCount(t)
-		nameW := iw - 2 - width(count) - 1
+		tag := ""
+		if t.matview() {
+			tag = " mv"
+		}
+		nameW := iw - 2 - width(count) - 1 - width(tag)
 		name := clean(t.FullName())
 		if width(name) > nameW {
 			name = fit(name, nameW)
@@ -391,7 +419,7 @@ func (m model) viewTablePane() string {
 
 		pad := maxInt(0, nameW-width(name))
 		line := base.Render(" ") + schemaSt.Render(schema) + relSt.Render(rel) +
-			base.Render(strings.Repeat(" ", pad+1)) + countSt.Render(count) + base.Render(" ")
+			countSt.Render(tag) + base.Render(strings.Repeat(" ", pad+1)) + countSt.Render(count) + base.Render(" ")
 		lines = append(lines, padLine(line, iw))
 	}
 	if len(vis) == 0 {
@@ -443,6 +471,12 @@ func (m model) viewGridPane() string {
 
 	if len(m.cols) == 0 {
 		lines = append(lines, st.muted.Render(" (table has no columns)"))
+		return box(title, "", lines, w, h, focused)
+	}
+	if !m.cur.Populated {
+		lines = append(lines, "",
+			st.warn.Render(" Materialized view is not populated (created WITH NO DATA)."),
+			st.muted.Render(" Run REFRESH MATERIALIZED VIEW in psql to fill it. Press D for its DDL."))
 		return box(title, "", lines, w, h, focused)
 	}
 
@@ -585,6 +619,10 @@ func (m model) viewDialog() string {
 		return m.viewSearch()
 	case dlgHelp:
 		return m.viewHelp()
+	case dlgDDL:
+		return m.viewDDL()
+	case dlgSave:
+		return m.viewSave()
 	}
 	return ""
 }
@@ -626,7 +664,7 @@ func (m model) viewEdit() string {
 	ti := m.input
 	ti.Width = maxInt(1, iw-3)
 	body := []string{
-		st.muted.Render("Column  ") + st.text.Bold(true).Render(clean(c.Name)) + st.muted.Render("  "+c.Type),
+		st.muted.Render("Column  ") + st.text.Bold(true).Render(clean(c.Name)) + st.muted.Render("  "+c.TypeDisplay),
 		st.muted.Render("Row     ") + st.text.Render(fit(m.pkDescription(), iw-8)),
 		"",
 		inputLine(ti.View(), iw),
@@ -759,6 +797,7 @@ func (m model) viewHelp() string {
 		k("enter l", "open table"),
 		k("/", "filter tables (esc clears)"),
 		k("r", "refresh counts and sizes"),
+		k("D", "show DDL of the table under the cursor"),
 		"",
 		h("Data"),
 		k(gl.Arrows+" h j k l", "move cell cursor"),
@@ -769,11 +808,193 @@ func (m model) viewHelp() string {
 		k("a / d", "add row / delete row"),
 		k("/", "search all columns"),
 		k("r", "reload page"),
+		k("D", "show DDL (w saves it to a file)"),
 		k("esc", "clear search, then back to tables"),
+		"",
+		h("Materialized views (mv) are read-only."),
 	}
 	// Drop lines from the end if the terminal is too short.
 	if max := m.height - 6; len(body) > max && max > 0 {
 		body = body[:max]
 	}
 	return dialogBox("Keys", keyHints("esc", "close"), body, w, st.dialogB)
+}
+
+// ---------- DDL dialog ----------
+
+// DDL dialog geometry: almost full screen. dialogBox adds 5 lines (border,
+// blank, blank, hints, border); one more line shows the position/status.
+func (m model) ddlDialogWidth() int { return maxInt(30, m.width-6) }
+func (m model) ddlViewRows() int    { return maxInt(1, m.height-4-6) }
+func (m model) ddlViewCols() int    { return maxInt(10, m.ddlDialogWidth()-4) }
+
+func (m model) ddlMaxWidth() int {
+	w := 0
+	for _, l := range m.ddlLines {
+		w = maxInt(w, width(expandTabs(l)))
+	}
+	return w
+}
+
+func expandTabs(s string) string { return strings.ReplaceAll(s, "\t", "    ") }
+
+func (m model) viewDDL() string {
+	w := m.ddlDialogWidth()
+	cols := m.ddlViewCols()
+	rows := m.ddlViewRows()
+
+	// The literal state is carried over lines, so a multi-line comment
+	// literal is coloured correctly even when scrolled into the middle.
+	inLit := false
+	for i := 0; i < m.ddlRow && i < len(m.ddlLines); i++ {
+		_, inLit = highlightSQL(expandTabs(m.ddlLines[i]), inLit)
+	}
+	var body []string
+	end := minInt(len(m.ddlLines), m.ddlRow+rows)
+	for i := m.ddlRow; i < end; i++ {
+		var hl string
+		hl, inLit = highlightSQL(clean(expandTabs(m.ddlLines[i])), inLit)
+		if m.ddlCol > 0 {
+			hl = ansi.Cut(hl, m.ddlCol, m.ddlCol+cols)
+		} else {
+			hl = ansi.Truncate(hl, cols, "")
+		}
+		body = append(body, hl)
+	}
+	for len(body) < rows {
+		body = append(body, "")
+	}
+
+	// Position line, or the status message (for example the saved path).
+	pos := fmt.Sprintf("lines %d-%d of %d", m.ddlRow+1, end, len(m.ddlLines))
+	if mw := m.ddlMaxWidth(); mw > cols {
+		pos += fmt.Sprintf("  %s  col %d of %d", gl.Dot, m.ddlCol+1, mw)
+	}
+	status := st.muted.Render(pos)
+	switch {
+	case m.status != "" && m.statusKind == stOk:
+		status = st.ok.Render(fit(clean(m.status), cols))
+	case m.status != "" && m.statusKind == stErr:
+		status = st.err.Render(fit(clean(m.status), cols))
+	}
+	body = append(body, status)
+
+	hints := keyHints(gl.ArrowsUD, "scroll", "pgup pgdn", "page", "g G", "top/end", "←→", "sideways", "w", "save", "esc", "close")
+	if gl.Arrows != "←→" {
+		hints = keyHints(gl.ArrowsUD, "scroll", "pgup pgdn", "page", "g G", "top/end", "h l", "sideways", "w", "save", "esc", "close")
+	}
+	return dialogBox("DDL "+m.ddlRef.FullName(), hints, body, w, st.dialogB)
+}
+
+func (m model) viewSave() string {
+	w := m.dialogWidth(maxInt(72, minInt(m.width-4, width(m.saveInput.Value())+8)))
+	iw := w - 4
+	ti := m.saveInput
+	ti.Width = maxInt(1, iw-3)
+	body := []string{
+		st.muted.Render("Save the DDL of ") + st.text.Bold(true).Render(clean(m.ddlRef.FullName())) + st.muted.Render(" to:"),
+		"",
+		inputLine(ti.View(), iw),
+	}
+	hints := keyHints("enter", "save", "esc", "back")
+	if m.saveConfirm {
+		body = append(body, "", st.warn.Render("The file exists. Overwrite it? (y/n)"))
+		hints = keyHints("y", "overwrite", "n/esc", "change name")
+	} else if m.statusKind == stErr && m.status != "" {
+		body = append(body, "")
+		body = append(body, m.dialogError(iw)...)
+	}
+	return dialogBox("Save DDL", hints, body, w, st.dialogB)
+}
+
+// sqlKeywords are coloured in the DDL view. Only upper-case words are
+// matched: the catalog functions write keywords in upper case and
+// identifiers in lower case, so this needs no SQL parser.
+var sqlKeywords = map[string]bool{}
+
+func init() {
+	for _, k := range strings.Fields(`CREATE TABLE UNLOGGED MATERIALIZED VIEW INDEX UNIQUE ON USING
+		PRIMARY KEY FOREIGN REFERENCES CHECK CONSTRAINT EXCLUDE DEFAULT NOT NULL
+		GENERATED ALWAYS BY AS IDENTITY STORED VIRTUAL COLLATE PARTITION OF FOR
+		VALUES FROM TO IN WITH MODULUS REMAINDER INHERITS TRIGGER BEFORE AFTER
+		INSTEAD INSERT UPDATE DELETE TRUNCATE OR EACH ROW STATEMENT EXECUTE
+		FUNCTION PROCEDURE WHEN COMMENT IS COLUMN SELECT WHERE AND JOIN LEFT
+		RIGHT INNER OUTER FULL CROSS GROUP ORDER HAVING LIMIT OFFSET UNION ALL
+		DISTINCT CASE THEN ELSE END DATA NO MATCH SIMPLE ACTION CASCADE RESTRICT
+		SET DEFERRABLE INITIALLY DEFERRED IMMEDIATE INCLUDE NULLS ASC DESC
+		FIRST LAST RANGE LIST HASH MINVALUE MAXVALUE ONLY TRUE FALSE LIKE ILIKE
+		BETWEEN EXISTS ANY INTERVAL CAST OVER WINDOW LATERAL VALID
+		CURRENT_DATE CURRENT_TIMESTAMP CURRENT_TIME LOCALTIMESTAMP CURRENT_USER`) {
+		sqlKeywords[k] = true
+	}
+}
+
+// highlightSQL colours one line: keywords in the accent colour, '...'
+// literals in the ok colour, -- comments muted. inLit says whether the line
+// starts inside a string literal; the state at the end is returned.
+func highlightSQL(line string, inLit bool) (string, bool) {
+	var b strings.Builder
+	rs := []rune(line)
+	i := 0
+	flushText := func(s string) { b.WriteString(st.text.Render(s)) }
+	for i < len(rs) {
+		switch {
+		case inLit:
+			j := i
+			for j < len(rs) {
+				if rs[j] == '\'' {
+					if j+1 < len(rs) && rs[j+1] == '\'' {
+						j += 2
+						continue
+					}
+					j++
+					inLit = false
+					break
+				}
+				j++
+			}
+			b.WriteString(st.ok.Render(string(rs[i:j])))
+			i = j
+		case rs[i] == '\'':
+			inLit = true
+			b.WriteString(st.ok.Render("'"))
+			i++
+		case rs[i] == '-' && i+1 < len(rs) && rs[i+1] == '-':
+			b.WriteString(st.muted.Render(string(rs[i:])))
+			i = len(rs)
+		case rs[i] == '"':
+			j := i + 1
+			for j < len(rs) && rs[j] != '"' {
+				j++
+			}
+			j = minInt(j+1, len(rs))
+			flushText(string(rs[i:j]))
+			i = j
+		case isWordRune(rs[i]):
+			j := i
+			for j < len(rs) && isWordRune(rs[j]) {
+				j++
+			}
+			w := string(rs[i:j])
+			if sqlKeywords[w] {
+				b.WriteString(st.accent.Render(w))
+			} else {
+				flushText(w)
+			}
+			i = j
+		default:
+			j := i
+			for j < len(rs) && !isWordRune(rs[j]) && rs[j] != '\'' && rs[j] != '"' &&
+				!(rs[j] == '-' && j+1 < len(rs) && rs[j+1] == '-') {
+				j++
+			}
+			flushText(string(rs[i:j]))
+			i = j
+		}
+	}
+	return b.String(), inLit
+}
+
+func isWordRune(r rune) bool {
+	return r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9'
 }

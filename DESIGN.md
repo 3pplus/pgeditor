@@ -2,7 +2,7 @@
 
 This file records UI and architecture decisions and the reasons behind them, for future developers and AI coding agents. When you change one of these behaviours, update the matching section here.
 
-Version covered: **0.2.0**
+Version covered: **0.3.0** (sections 1–12 were written for 0.2.0, sections 13–18 for 0.3.0)
 
 ## 1. Goals for 0.2.0
 
@@ -69,7 +69,7 @@ key hints    context-dependent short key list (? for full help)
 
 - **Two panes** (requested). Tab switches focus; the focused pane has an accent border and title. The sidebar width follows the longest `schema.table` plus its row count, limited to 22-48 columns and at most 40 % of the terminal.
 - **Pane borders are drawn by hand** (`view.go: box`) instead of Lip Gloss borders, because Lip Gloss 1.x cannot put titles or footers into a border, and hand-drawing keeps exact control of widths.
-- **Grid columns**: width = longest value on the current page, clamped to 3-32 cells; one space of padding on each side; `│` separators. Numeric types (`int2/4/8`, `numeric`, `float4/8`, `money`, `oid`) are right-aligned, using `udt_name` from `information_schema.columns`.
+- **Grid columns**: width = longest value on the current page, clamped to 3-32 cells; one space of padding on each side; `│` separators. Numeric types (`int2/4/8`, `numeric`, `float4/8`, `money`, `oid`) are right-aligned, using the type name (`pg_type.typname`; up to 0.2.0 `udt_name` from `information_schema.columns`).
 - **Zebra striping** on odd rows (`Zebra` background), on by default, `z` toggles, `--no-zebra` starts without it.
 - **NULL** is drawn as italic, dimmed `NULL`, so it is distinguishable from the text "NULL" in most cases.
 - **Status bar**: the message (green for success, red for errors) has priority; the info text is shortened first when space is short. Messages are cleared on the next grid key or pane switch.
@@ -108,3 +108,64 @@ Against PostgreSQL 18 with tables in several schemas (including a quoted schema 
 - Rendering checked in xterm (dark and light background), inside tmux, at 120×32 and 70×18, with and without `--ascii`.
 - Edit, set `NULL`, invalid input (dialog keeps the error), insert, delete, search, paging, table filter, theme toggle.
 - Cross-compiled for Linux, FreeBSD and Windows (amd64). Windows Terminal was not available for testing; see APPLY.md for the manual checklist.
+
+## 13. DDL view (0.3.0)
+
+`D` (Shift+d) shows the DDL of a table in a large scrollable overlay. In the table list it is the table under the cursor, in the grid the open table.
+
+**Built from the catalog, not with pg_dump.** PostgreSQL has no `pg_get_tabledef()` (still none in 18), so the statement is assembled in `ddl.go` from several small catalog queries over the existing connection, using the server's own helper functions where they exist: `format_type`, `pg_get_expr`, `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_triggerdef`, `pg_get_partkeydef`, `pg_get_viewdef`. Reasons: no external program (pg_dump may be missing, or a different major version than the server, which it refuses), works the same on Windows, needs no second login, and the output is focused on one table. The cost is that pgeditor's DDL covers less than pg_dump; this is stated in the header comment of every generated script.
+
+Covered: column types, non-default collations, defaults, identity (`attidentity`), generated columns (`attgenerated`: `s` STORED, `v` VIRTUAL from PostgreSQL 18), NOT NULL; PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY, EXCLUDE (constraint types `p u c f x`; PostgreSQL 18's `n` NOT NULL constraints are skipped because NOT NULL is written on the column); UNLOGGED; INHERITS; PARTITION BY; a partition as `PARTITION OF parent FOR VALUES …`; storage parameters (`WITH (…)`); indexes; triggers; table and column comments; for a partitioned table a list of its partitions as comments.
+
+Deliberately not covered: owner, grants, row-level security policies, identity sequence options, extended statistics, publications, rules. Owner and grants are environment-specific and usually unwanted when the DDL is copied to another database.
+
+Rules that avoid duplicate or wrong statements:
+
+- Only constraints with `conislocal` are written. Inherited columns (`attislocal = false`) are not repeated on children and partitions.
+- Indexes that back a constraint (`pg_constraint.conindid`) are part of the constraint and are skipped.
+- Indexes on a partition that were created from the parent's index (`pg_class.relispartition` on the index) are skipped; creating the parent index creates them.
+- On a partitioned table `pg_get_indexdef` writes `ON ONLY`, as pg_dump needs it. pgeditor removes `ONLY`, so the statement creates the partition indexes too, which is what a reader expects.
+- Internal triggers (`tgisinternal`, for example foreign-key triggers) and, from PostgreSQL 13, triggers cloned onto partitions (`tgparentid <> 0`) are skipped.
+- Names are written with `quote_ident` (quoted only where needed), like pg_dump, not with pgx's always-quote.
+
+The generated DDL for the test schema was applied to a fresh schema with `psql -v ON_ERROR_STOP=1` without errors (round-trip test, see section 18).
+
+**Highlighting** is a small per-line tokenizer in `view.go` (`highlightSQL`), not a SQL parser: upper-case words from a fixed keyword list in the accent colour, `'…'` literals in the ok colour, `--` comments muted, double-quoted identifiers untouched. It works because the catalog functions write keywords in upper case and identifiers in lower case. The literal state is carried across lines, so a multi-line comment literal stays coloured when scrolled into the middle. Horizontal scrolling uses `ansi.Cut` on the already styled line, so styles are not broken by the cut.
+
+## 14. Saving the DDL
+
+`w` in the DDL view opens a file-name dialog prefilled with `<system temp dir>/pgeditor-<db>-<schema>.<table>-YYYYMMDD-HHMM.sql` (`os.TempDir()`: `$TMPDIR` or `/tmp` on Unix, `%TEMP%` on Windows). The user can overwrite the name; a leading `~` is expanded. Characters that are invalid in Windows file names, control characters and spaces in the generated part are replaced by `_`, so the same name works on every platform. If the file exists, the dialog asks y/n before overwriting. Saving is a plain `os.WriteFile` with mode 0644 and needs no database command, so it does not take the "one command at a time" guard. The saved absolute path is shown inside the DDL dialog and in the status bar.
+
+Clipboard copy was considered and left out: OSC 52 is not supported everywhere (tmux needs `set-clipboard on`, some terminals disable it), and a file is the more reliable way to hand DDL to psql or an editor.
+
+## 15. Materialized views
+
+Listed together with tables (the overview now reads `pg_class` with `relkind IN ('r','p','m')`, because `information_schema.tables` does not include materialized views) and marked with a muted `mv` tag. The privilege filter mirrors information_schema's rule: owner (`pg_has_role(relowner, 'USAGE')`) or any table or column privilege.
+
+They are **strictly read-only** in pgeditor: Enter/`e`/`a`/`d` are refused with "Materialized view is read-only.", the status bar shows "read-only (materialized view)" and the key hints omit edit keys. PostgreSQL itself refuses DML on them; pgeditor also does not offer `REFRESH MATERIALIZED VIEW` (user decision: keep it read-only; refresh can take long and lock the view).
+
+A materialized view created `WITH NO DATA` (`relispopulated = false`) cannot be selected from; reading it is an error. pgeditor shows "no data" in the table list, skips the row count, and the grid shows a "not populated" note instead of querying it. The DDL ends with `WITH NO DATA` in that case.
+
+## 16. Partitioned tables
+
+Partitioned tables and their partitions are listed separately. A partitioned table has no statistics or storage of its own, so its row estimate and size are the sums over its direct partitions; without this, `reltuples = -1` would trigger an exact `count(*)` over all partitions on every refresh.
+
+## 17. PostgreSQL versions
+
+`server_version_num` is read at connect and kept in `model.server`; the header shows the version (for example "PG 18.7").
+
+- **Below 10: refused** with a clear message. The catalog queries rely on `pg_class.relispartition` and `pg_attribute.attidentity`, which appeared in 10.
+- `attgenerated` is only read from 12 (it does not exist before); VIRTUAL generated columns exist from 18.
+- `tgparentid` (cloned partition triggers) is only used from 13.
+- Tested on 18 only; intended for 12 and newer. The pgx driver itself officially supports the PostgreSQL versions that are still supported upstream (14+ at the time of writing); older servers usually work but are not tested by pgx either. The user decided against setting up test servers for old versions.
+
+Column metadata in `loadTable` now also comes from `pg_attribute` (with `format_type` for display, for example `character varying(50)` instead of `varchar`), and the primary key from `pg_index.indisprimary`, so the grid works for materialized views (which are missing from `information_schema.columns`).
+
+## 18. Testing done for 0.3.0
+
+Against PostgreSQL 18.7, schema `t03` with: a partitioned table (identity, `DEFAULT current_date`, CHECK, FK with `ON DELETE CASCADE`, VIRTUAL generated column, `varchar(50)` default with a quote, composite PK, index, row trigger, table comment, two-line column comment), two partitions (one with `fillfactor`), a table with a `COLLATE "C"` column, an UNLOGGED table, a populated materialized view with a unique index and comment, and one `WITH NO DATA`.
+
+- DDL of every object generated; all of it applied to a new schema with `ON_ERROR_STOP` (round trip) without errors.
+- DDL view: scrolling, `G`, horizontal scroll at 80×24, highlighting in dark and light theme, save to `/tmp`, overwrite prompt.
+- Materialized views: `mv` tag, read-only refusal, "not populated" grid.
+- Cross-compiled for Linux, FreeBSD, Windows (amd64) and macOS (arm64).

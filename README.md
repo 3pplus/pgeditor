@@ -2,7 +2,9 @@
 
 A small, keyboard-driven terminal UI (TUI) for browsing and editing PostgreSQL tables. It is written in Go with [pgx](https://github.com/jackc/pgx), [Bubble Tea](https://github.com/charmbracelet/bubbletea) and [Lip Gloss](https://github.com/charmbracelet/lipgloss), and it uses the same connection settings as `psql`.
 
-Current version: **0.2.0**
+Current version: **0.3.0**
+
+
 
 ## Features
 
@@ -17,10 +19,12 @@ Current version: **0.2.0**
 - Paging (100 rows per page) with correct ordering by primary key.
 - Case-insensitive search across all columns, executed in the database (covers all pages).
 - Works with any column type by exchanging values as text (numbers, dates, UUIDs, booleans and so on).
+- Shows the DDL of a table, partitioned table or materialized view (`D`), with syntax colouring, and saves it to a `.sql` file (`w`).
+- Lists materialized views (marked `mv`) and shows their data read-only.
 
 ## Requirements
 
-- PostgreSQL (developed against PostgreSQL 18; any supported version should work).
+- PostgreSQL 10 or newer is required (older servers are refused at connect). Tested on PostgreSQL 18; intended for 12 and newer.
 - A recent Go toolchain to build (developed on FreeBSD; it builds wherever Go and a terminal are available).
 
 ## Build
@@ -79,6 +83,7 @@ Press `?` at any time for the full key list.
 | Key | Action |
 |---|---|
 | Tab / Shift+Tab | Switch focus between the table list and the data grid |
+| `D` | Show the DDL (table list: table under the cursor; grid: open table) |
 | `t` | Toggle dark / light theme |
 | `z` | Toggle zebra striping |
 | `?` | Key help |
@@ -120,6 +125,8 @@ Press `?` at any time for the full key list.
 | Add row | Tab / Down next field, Shift+Tab / Up previous field, Ctrl+S or Enter on the last field inserts, Esc cancels |
 | Search | Enter applies (empty clears the filter), Esc cancels |
 | Delete | `y` confirms, `n` or Esc cancels |
+| DDL | Up/Down `j` `k`, PgUp/PgDn, `g` / `G`, Left/Right `h` `l` scroll sideways, `w` saves to a file, Esc / `q` / `D` closes |
+| Save DDL | The file name is prefilled with a name in the system temp directory and can be changed; Enter saves, `y` / `n` when the file exists, Esc goes back |
 
 If a save fails (for example invalid input for the column type), the dialog stays open with the database error, so the input is not lost.
 
@@ -127,6 +134,9 @@ If a save fails (for example invalid input for the column type), the dialog stay
 
 - **Ordering.** Rows are ordered by the primary key using the real column types, so integer keys sort numerically. Tables without a primary key are ordered by `ctid`.
 - **Editing and deleting** require a primary key, because rows are identified by it. Tables without one can be viewed and can receive inserts, but cannot be edited or deleted from.
+- **Materialized views** are read-only: they are shown, but cannot be edited, added to or deleted from, and pgeditor does not refresh them. One created `WITH NO DATA` shows a "not populated" note.
+- **DDL** is built from the system catalog over the existing connection; pg_dump is not needed. It covers columns, constraints, partitioning, inheritance, storage parameters, indexes, triggers and comments, but not owner, grants, policies or identity sequence options. Use `pg_dump --schema-only -t` when you need those.
+- **Partitioned tables** show the sum of their partitions' row estimates and sizes.
 - **Generated columns.** `GENERATED ALWAYS` columns are read-only and are skipped in the add-row form.
 - **Add-row form.** Empty fields are omitted from the `INSERT`, so the column default (or `NULL`) applies. An empty string therefore cannot be inserted through the form.
 - **Search** is a substring match (`ILIKE '%text%'`) against every column cast to text, including columns that are scrolled out of view. Short numeric terms can match unexpected columns, for example fractional seconds in timestamps. The `%` and `_` characters are matched literally.
@@ -161,6 +171,7 @@ If a save fails (for example invalid input for the column type), the dialog stay
 | `theme.go` | Colour palettes, styles and glyph sets |
 | `text.go` | Width-safe text helpers and the dialog overlay |
 | `database.go` | Connection, table overview, paging, search and write operations |
+| `ddl.go` | DDL reconstruction from the catalog, and saving it |
 | `DESIGN.md` | UI design decisions and their reasons |
 | `LICENSE.md` | BSD 2-Clause license |
 

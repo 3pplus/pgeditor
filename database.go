@@ -42,6 +42,16 @@ func pkArgs(cols []colInfo, pk []string, row []*string) []any {
 
 // ---------- connection and table overview ----------
 
+// minServerVersion is the oldest server accepted (server_version_num).
+// The catalog queries rely on pg_class.relispartition and
+// pg_attribute.attidentity (PostgreSQL 10). See DESIGN.md, "PostgreSQL versions".
+const minServerVersion = 100000
+
+type serverInfo struct {
+	Num     int    // server_version_num, for example 180007
+	Version string // short display form, for example "18.7"
+}
+
 func connect(connString string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -52,12 +62,11 @@ func connect(connString string) tea.Cmd {
 			return connectedMsg{Err: err}
 		}
 
-		tables, name, size, err := fetchOverview(ctx, conn)
-		if err != nil {
+		msg := overviewMsg(ctx, conn)
+		if msg.Err != nil {
 			conn.Close(ctx)
-			return connectedMsg{Err: err}
 		}
-		return connectedMsg{Conn: conn, Tables: tables, DBName: name, DBSize: size}
+		return msg
 	}
 }
 
@@ -65,37 +74,70 @@ func refreshTables(conn *pgx.Conn) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-
-		tables, name, size, err := fetchOverview(ctx, conn)
-		if err != nil {
-			return connectedMsg{Err: err}
-		}
-		return connectedMsg{Conn: conn, Tables: tables, DBName: name, DBSize: size}
+		return overviewMsg(ctx, conn)
 	}
 }
 
-func fetchOverview(ctx context.Context, conn *pgx.Conn) ([]tableRef, string, string, error) {
-	var dbName, dbSize string
+func overviewMsg(ctx context.Context, conn *pgx.Conn) connectedMsg {
+	var dbName, dbSize, version string
+	var num int
 	err := conn.QueryRow(ctx, `
-		SELECT current_database(), pg_size_pretty(pg_database_size(current_database()))
-	`).Scan(&dbName, &dbSize)
+		SELECT current_database(),
+		       pg_size_pretty(pg_database_size(current_database())),
+		       current_setting('server_version_num')::int,
+		       current_setting('server_version')
+	`).Scan(&dbName, &dbSize, &num, &version)
 	if err != nil {
-		return nil, "", "", err
+		return connectedMsg{Err: err}
+	}
+	if f := strings.Fields(version); len(f) > 0 {
+		version = f[0] // "18.7 (Ubuntu 18.7-1)" -> "18.7"
+	}
+	srv := serverInfo{Num: num, Version: version}
+	if num < minServerVersion {
+		return connectedMsg{Err: fmt.Errorf("PostgreSQL %s is not supported; pgeditor needs PostgreSQL 10 or newer (12 or newer recommended)", version)}
 	}
 
+	tables, err := fetchOverview(ctx, conn)
+	if err != nil {
+		return connectedMsg{Err: err}
+	}
+	return connectedMsg{Conn: conn, Tables: tables, DBName: dbName, DBSize: dbSize, Server: srv}
+}
+
+// fetchOverview lists tables, partitioned tables and materialized views the
+// user can access. information_schema.tables is not used because it does
+// not include materialized views; the privilege test below mirrors its rule
+// (owner, or any table or column privilege).
+func fetchOverview(ctx context.Context, conn *pgx.Conn) ([]tableRef, error) {
 	rows, err := conn.Query(ctx, `
-		SELECT t.table_schema, t.table_name,
-		       c.reltuples::bigint,
-		       pg_size_pretty(pg_total_relation_size(c.oid))
-		FROM information_schema.tables t
-		JOIN pg_namespace n ON n.nspname = t.table_schema
-		JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name
-		WHERE t.table_type = 'BASE TABLE'
-		  AND t.table_schema NOT IN ('pg_catalog', 'information_schema')
-		ORDER BY t.table_schema, t.table_name
+		SELECT n.nspname, c.relname, c.relkind::text,
+		       -- A partitioned table has no statistics or storage of its
+		       -- own: use the sum over its direct partitions, so that a
+		       -- large one is not counted with count(*) on every refresh.
+		       CASE WHEN c.relkind = 'p' THEN
+		            (SELECT COALESCE(sum(GREATEST(pc.reltuples, 0)), 0)::bigint
+		             FROM pg_inherits i JOIN pg_class pc ON pc.oid = i.inhrelid
+		             WHERE i.inhparent = c.oid)
+		       ELSE c.reltuples::bigint END,
+		       pg_size_pretty(CASE WHEN c.relkind = 'p' THEN
+		            (SELECT COALESCE(sum(pg_total_relation_size(i.inhrelid)), 0)::bigint
+		             FROM pg_inherits i WHERE i.inhparent = c.oid)
+		       ELSE pg_total_relation_size(c.oid) END),
+		       c.relispopulated
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN ('r', 'p', 'm')
+		  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+		  AND n.nspname NOT LIKE 'pg\_toast%'
+		  AND n.nspname NOT LIKE 'pg\_temp\_%'
+		  AND (pg_has_role(c.relowner, 'USAGE')
+		       OR has_table_privilege(c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+		       OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
+		ORDER BY n.nspname, c.relname
 	`)
 	if err != nil {
-		return nil, "", "", err
+		return nil, err
 	}
 
 	var tables []tableRef
@@ -103,19 +145,23 @@ func fetchOverview(ctx context.Context, conn *pgx.Conn) ([]tableRef, string, str
 	for rows.Next() {
 		var t tableRef
 		var est int64
-		if err := rows.Scan(&t.Schema, &t.Name, &est, &t.Size); err != nil {
+		if err := rows.Scan(&t.Schema, &t.Name, &t.Kind, &est, &t.Size, &t.Populated); err != nil {
 			rows.Close()
-			return nil, "", "", err
+			return nil, err
 		}
 		tables = append(tables, t)
 		estimates = append(estimates, est)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, "", "", err
+		return nil, err
 	}
 
 	for i := range tables {
+		if !tables[i].Populated {
+			tables[i].Rows = -1 // unpopulated materialized view cannot be read
+			continue
+		}
 		if estimates[i] >= approxThreshold {
 			tables[i].Rows = estimates[i]
 			tables[i].Approx = true
@@ -129,26 +175,31 @@ func fetchOverview(ctx context.Context, conn *pgx.Conn) ([]tableRef, string, str
 		}
 	}
 
-	return tables, dbName, dbSize, nil
+	return tables, nil
 }
 
 // ---------- table data ----------
 
-func loadTable(conn *pgx.Conn, ref tableRef, page int, search string) tea.Cmd {
+func loadTable(conn *pgx.Conn, srv serverInfo, ref tableRef, page int, search string) tea.Cmd {
 	return func() tea.Msg {
 		ctx := context.Background()
 
-		colRows, err := conn.Query(ctx, `
-			SELECT column_name, udt_name,
-			       (column_default IS NOT NULL
-			        OR is_identity = 'YES'
-			        OR is_generated = 'ALWAYS') AS auto,
-			       (is_generated = 'ALWAYS'
-			        OR COALESCE(identity_generation, '') = 'ALWAYS') AS readonly
-			FROM information_schema.columns
-			WHERE table_schema = $1 AND table_name = $2
-			ORDER BY ordinal_position
-		`, ref.Schema, ref.Name)
+		// Columns from pg_attribute (information_schema.columns does not
+		// include materialized views). attidentity exists from PostgreSQL
+		// 10, attgenerated from 12.
+		ident, gen := "a.attidentity::text", "''"
+		if srv.Num >= 120000 {
+			gen = "a.attgenerated::text"
+		}
+		colRows, err := conn.Query(ctx, fmt.Sprintf(`
+			SELECT a.attname, t.typname, format_type(a.atttypid, a.atttypmod),
+			       (a.atthasdef OR %[1]s <> '' OR %[2]s <> '') AS auto,
+			       (%[2]s <> '' OR %[1]s = 'a') AS readonly
+			FROM pg_attribute a
+			JOIN pg_type t ON t.oid = a.atttypid
+			WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped
+			ORDER BY a.attnum
+		`, ident, gen), qualified(ref))
 		if err != nil {
 			return tableLoadedMsg{Ref: ref, Err: err}
 		}
@@ -156,7 +207,7 @@ func loadTable(conn *pgx.Conn, ref tableRef, page int, search string) tea.Cmd {
 		var cols []colInfo
 		for colRows.Next() {
 			var c colInfo
-			if err := colRows.Scan(&c.Name, &c.Type, &c.Auto, &c.ReadOnly); err != nil {
+			if err := colRows.Scan(&c.Name, &c.Type, &c.TypeDisplay, &c.Auto, &c.ReadOnly); err != nil {
 				colRows.Close()
 				return tableLoadedMsg{Ref: ref, Err: err}
 			}
@@ -168,16 +219,13 @@ func loadTable(conn *pgx.Conn, ref tableRef, page int, search string) tea.Cmd {
 		}
 
 		pkRows, err := conn.Query(ctx, `
-			SELECT kcu.column_name
-			FROM information_schema.table_constraints tc
-			JOIN information_schema.key_column_usage kcu
-			  ON tc.constraint_name = kcu.constraint_name
-			 AND tc.constraint_schema = kcu.constraint_schema
-			WHERE tc.table_schema = $1
-			  AND tc.table_name = $2
-			  AND tc.constraint_type = 'PRIMARY KEY'
-			ORDER BY kcu.ordinal_position
-		`, ref.Schema, ref.Name)
+			SELECT a.attname
+			FROM pg_index i
+			CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+			JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+			WHERE i.indrelid = $1::regclass AND i.indisprimary
+			ORDER BY k.ord
+		`, qualified(ref))
 		if err != nil {
 			return tableLoadedMsg{Ref: ref, Err: err}
 		}
@@ -194,6 +242,17 @@ func loadTable(conn *pgx.Conn, ref tableRef, page int, search string) tea.Cmd {
 		pkRows.Close()
 		if err := pkRows.Err(); err != nil {
 			return tableLoadedMsg{Ref: ref, Err: err}
+		}
+
+		// A materialized view created WITH NO DATA cannot be queried.
+		var populated bool
+		if err := conn.QueryRow(ctx, `SELECT relispopulated FROM pg_class WHERE oid = $1::regclass`,
+			qualified(ref)).Scan(&populated); err != nil {
+			return tableLoadedMsg{Ref: ref, Err: err}
+		}
+		ref.Populated = populated
+		if !populated {
+			return tableLoadedMsg{Ref: ref, Cols: cols, PK: pk}
 		}
 
 		// Optional search filter across all columns.

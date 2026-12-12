@@ -8,7 +8,8 @@ package main
 //   view.go     layout and rendering (Bubble Tea View)
 //   theme.go    colour palettes, styles and glyph sets
 //   text.go     width-safe text helpers and the dialog overlay
-//   database.go all SQL
+//   database.go SQL for listing, loading and editing
+//   ddl.go      DDL reconstruction from the catalog, and saving it
 //
 // Design decisions are recorded in DESIGN.md.
 
@@ -31,20 +32,27 @@ var version = strings.TrimSpace(versionFile)
 const pageSize = 100
 
 type tableRef struct {
-	Schema string
-	Name   string
-	Rows   int64  // -1 = unknown
-	Approx bool   // true = planner estimate
-	Size   string // total size incl. indexes
+	Schema    string
+	Name      string
+	Kind      string // pg_class.relkind: r table, p partitioned table, m materialized view
+	Populated bool   // false only for a materialized view created WITH NO DATA
+	Rows      int64  // -1 = unknown
+	Approx    bool   // true = planner estimate
+	Size      string // total size incl. indexes
 }
+
+// matview reports whether the relation is a materialized view. Materialized
+// views are strictly read-only in pgeditor (no edit, add, delete or refresh).
+func (t tableRef) matview() bool { return t.Kind == "m" }
 
 func (t tableRef) FullName() string { return t.Schema + "." + t.Name }
 
 type colInfo struct {
-	Name     string
-	Type     string // udt_name, for example int4, text, timestamptz
-	Auto     bool
-	ReadOnly bool
+	Name        string
+	Type        string // pg_type.typname, for example int4, text, timestamptz
+	TypeDisplay string // format_type(), for example "character varying(50)"
+	Auto        bool
+	ReadOnly    bool
 }
 
 // numeric reports whether values of this column are right-aligned.
@@ -72,6 +80,8 @@ const (
 	dlgConfirm
 	dlgSearch
 	dlgHelp
+	dlgDDL
+	dlgSave
 )
 
 type statusKind int
@@ -101,6 +111,7 @@ type model struct {
 	dbSize string
 	dbUser string
 	dbHost string
+	server serverInfo
 
 	// table pane
 	focus       focusPane
@@ -131,6 +142,14 @@ type model struct {
 	form        []textinput.Model
 	formCols    []int
 	formIdx     int
+
+	// DDL dialog and save dialog
+	ddlRef      tableRef
+	ddlLines    []string
+	ddlRow      int // first visible line
+	ddlCol      int // horizontal scroll in cells
+	saveInput   textinput.Model
+	saveConfirm bool // file exists: waiting for y/n
 }
 
 type connectedMsg struct {
@@ -138,7 +157,19 @@ type connectedMsg struct {
 	Tables []tableRef
 	DBName string
 	DBSize string
+	Server serverInfo
 	Err    error
+}
+
+type ddlMsg struct {
+	Ref  tableRef
+	Text string
+	Err  error
+}
+
+type savedMsg struct {
+	Path string
+	Err  error
 }
 
 type tableLoadedMsg struct {
@@ -250,6 +281,7 @@ func main() {
 	m.input = newInput(1000, "")
 	m.searchInput = newInput(200, "text to find in any column")
 	m.filterInput = newInput(100, "filter tables")
+	m.saveInput = newInput(400, "file name")
 
 	final, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	if err != nil {
@@ -283,7 +315,7 @@ func (m model) Init() tea.Cmd {
 }
 
 func (m model) reload() tea.Cmd {
-	return loadTable(m.conn, m.cur, m.page, m.search)
+	return loadTable(m.conn, m.server, m.cur, m.page, m.search)
 }
 
 func (m model) totalPages() int {
@@ -296,6 +328,9 @@ func (m model) totalPages() int {
 // ---------- small helpers ----------
 
 func formatCount(t tableRef) string {
+	if !t.Populated {
+		return "no data"
+	}
 	if t.Rows < 0 {
 		return "?"
 	}
