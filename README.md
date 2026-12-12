@@ -2,7 +2,7 @@
 
 A small, keyboard-driven terminal UI (TUI) for browsing and editing PostgreSQL tables. It is written in Go with [pgx](https://github.com/jackc/pgx), [Bubble Tea](https://github.com/charmbracelet/bubbletea) and [Lip Gloss](https://github.com/charmbracelet/lipgloss), and it uses the same connection settings as `psql`.
 
-Current version: **0.1**
+Current version: **0.1.1**
 
 ## Features
 
