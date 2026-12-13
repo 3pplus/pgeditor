@@ -1,4 +1,4 @@
-module pgeditor
+module github.com/3pplus/pgeditor
 
 go 1.26.11
 
