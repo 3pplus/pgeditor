@@ -785,21 +785,17 @@ func (m model) viewHelp() string {
 	}
 	h := func(s string) string { return st.accent.Render(s) }
 	body := []string{
-		h("Everywhere"),
+		h("Keys"),
 		k("tab", "switch between table list and data"),
 		k("t", "toggle dark / light theme"),
 		k("z", "toggle zebra striping"),
 		k("?", "this help"),
 		k("q / ctrl+c", "quit"),
-		"",
-		h("Table list"),
 		k(gl.ArrowsUD+" j k", "move"),
 		k("enter l", "open table"),
 		k("/", "filter tables (esc clears)"),
 		k("r", "refresh counts and sizes"),
 		k("D", "show DDL of the table under the cursor"),
-		"",
-		h("Data"),
 		k(gl.Arrows+" h j k l", "move cell cursor"),
 		k("g G / 0 $", "first/last row, first/last column"),
 		k("pgup pgdn", "one screen up/down"),
@@ -810,14 +806,15 @@ func (m model) viewHelp() string {
 		k("r", "reload page"),
 		k("D", "show DDL (w saves it to a file)"),
 		k("esc", "clear search, then back to tables"),
-		"",
-		h("Materialized views (mv) are read-only."),
+		"--------",
+		h("SPDX-License-Identifier: BSD-2-Clause"),
+		h("(c) javor.evstatiev@3pplus.at"),
 	}
 	// Drop lines from the end if the terminal is too short.
 	if max := m.height - 6; len(body) > max && max > 0 {
 		body = body[:max]
 	}
-	return dialogBox("Keys", keyHints("esc", "close"), body, w, st.dialogB)
+	return dialogBox("Help/About", keyHints("esc", "close"), body, w, st.dialogB)
 }
 
 // ---------- DDL dialog ----------

@@ -1,6 +1,6 @@
 BSD 2-Clause License
 
-Copyright (c) 2026, YOUR NAME
+Copyright (c) 2026, Javor Evstatiev, javor.evstatiev@3pplus.at
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
